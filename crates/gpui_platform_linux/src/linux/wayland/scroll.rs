@@ -365,10 +365,12 @@ impl VelocityTracker {
                 return no_faster_than(median, newest);
             }
         }
-        // While speeding up, both newest movements are faster than the median.
-        let confirmed = no_faster_than(newest, second);
-        if confirmed * median > 0.0 && confirmed.abs() > median.abs() {
-            confirmed
+        // While speeding up or slowing down gently, both newest movements are on
+        // one side of the median; then the one nearer to it counts.
+        if newest * median > 0.0 && second * median > 0.0 {
+            let slow = newest.abs().min(second.abs());
+            let fast = newest.abs().max(second.abs());
+            median.abs().clamp(slow, fast).copysign(median)
         } else {
             median
         }
@@ -733,6 +735,19 @@ mod tests {
         for &(movements, newest) in cases {
             let speed = release_speed_of(movements);
             assert!((speed - newest).abs() < 1.0, "{movements:?}: {speed}");
+        }
+    }
+
+    #[test]
+    fn a_gentle_slow_down_releases_little_above_the_last_speed() {
+        for share in [0.85_f32, 0.9] {
+            let movements: Vec<(u32, f32)> = (0..6).map(|n| (8, 20.0 * share.powi(n))).collect();
+            let last = f64::from(20.0 * share.powi(5)) / 0.008;
+            let speed = release_speed_of(&movements);
+            assert!(
+                speed >= last && speed <= last * 1.2,
+                "{share}: {speed}, {last}"
+            );
         }
     }
 
