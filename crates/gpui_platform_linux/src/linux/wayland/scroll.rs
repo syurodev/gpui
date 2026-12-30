@@ -2,8 +2,7 @@
 //!
 //! Wayland compositors report finger motion and `wl_pointer.axis_stop` when
 //! fingers lift, leaving post-release inertia to the client. Release velocity
-//! is estimated via ordinary least-squares regression over recent samples,
-//! decelerated along a velocity-matched cubic Bézier curve, and boosted across
+//! is the typical speed of the last few movements, decelerated along a velocity-matched cubic Bézier curve, and boosted across
 //! rapid same-direction flicks.
 
 use std::{
@@ -12,45 +11,64 @@ use std::{
 };
 
 use calloop::{LoopHandle, RegistrationToken};
-use gpui::{Modifiers, Pixels, Point, point, px};
+use gpui::{Modifiers, Pixels, Point, Size, point, px};
 
 use super::window::WaylandWindowStatePtr;
 
-pub(super) struct FlingTick {
-    pub(super) window: WaylandWindowStatePtr,
+/// Bits of the `wl_pointer` axes, as the compositor names them.
+pub(super) const VERTICAL_AXIS: u8 = 1;
+pub(super) const HORIZONTAL_AXIS: u8 = 2;
+
+/// What a fling needs from a window. A trait so that the tests need none.
+pub(super) trait FlingWindow: Clone {
+    fn size(&self) -> Size<Pixels>;
+    fn is_same(&self, other: &Self) -> bool;
+}
+
+impl FlingWindow for WaylandWindowStatePtr {
+    fn size(&self) -> Size<Pixels> {
+        self.content_size()
+    }
+
+    fn is_same(&self, other: &Self) -> bool {
+        self.ptr_eq(other)
+    }
+}
+
+pub(super) struct FlingTick<W = WaylandWindowStatePtr> {
+    pub(super) window: W,
     pub(super) delta: Point<Pixels>,
     pub(super) modifiers: Modifiers,
 }
 
-pub(super) struct ScrollMomentum {
+pub(super) struct ScrollMomentum<W = WaylandWindowStatePtr> {
     loop_handle: LoopHandle<'static, ()>,
     velocity: VelocityTracker,
-    active: Option<ActiveFling>,
+    /// The axes that moved in this gesture and have not stopped yet.
+    moving_axes: u8,
+    active: Option<ActiveFling<W>>,
     boost: Option<FlingBoost>,
     fallback_timer: Option<RegistrationToken>,
 }
 
-impl ScrollMomentum {
+impl<W: FlingWindow> ScrollMomentum<W> {
     const MAX_FLING_VIEWPORTS: f64 = 3.0;
 
     pub(super) fn new(loop_handle: LoopHandle<'static, ()>) -> Self {
         Self {
             loop_handle,
             velocity: VelocityTracker::default(),
+            moving_axes: 0,
             active: None,
             boost: None,
             fallback_timer: None,
         }
     }
 
-    pub(super) fn is_active(&self) -> bool {
-        self.active.is_some()
-    }
-
-    pub(super) fn is_active_on(&self, window: &WaylandWindowStatePtr) -> bool {
+    pub(super) fn is_active_on(&self, window: &W) -> bool {
         self.active
             .as_ref()
-            .is_some_and(|fling| fling.window.ptr_eq(window))
+            .is_some_and(|fling| fling.window.is_same(window))
     }
 
     pub(super) fn last_tick(&self) -> Option<Instant> {
@@ -65,7 +83,29 @@ impl ScrollMomentum {
         self.fallback_timer = None;
     }
 
-    pub(super) fn record_scroll(&mut self, time_ms: u32, delta: Point<Pixels>) {
+    /// Takes one `wl_pointer.frame` of finger scrolling: its movement, if any,
+    /// with the axes that moved, and the axes that stopped. True when the last
+    /// moving axis has stopped, so the fingers have lifted. A stop can be in
+    /// the frame of the last movement: the caller delivers that movement first.
+    pub(super) fn finger_frame(
+        &mut self,
+        motion: Option<(u32, Point<Pixels>, u8)>,
+        stopped_axes: u8,
+    ) -> bool {
+        if let Some((time_ms, delta, axes)) = motion {
+            // An axis of an older gesture that never got its stop is forgotten.
+            if self.velocity.has_rested(time_ms) {
+                self.moving_axes = 0;
+            }
+            self.moving_axes |= axes;
+            self.record_scroll(time_ms, delta);
+        }
+        let was_moving = self.moving_axes != 0;
+        self.moving_axes &= !stopped_axes;
+        was_moving && self.moving_axes == 0
+    }
+
+    fn record_scroll(&mut self, time_ms: u32, delta: Point<Pixels>) {
         self.catch(time_ms);
         self.velocity.push(time_ms, delta);
         self.boost = self
@@ -90,9 +130,22 @@ impl ScrollMomentum {
     pub(super) fn reset(&mut self) {
         self.cancel();
         self.velocity.clear();
+        self.moving_axes = 0;
     }
 
-    pub(super) fn cancel_if_window(&mut self, window: &WaylandWindowStatePtr) {
+    /// Every scroll event sets the window's modifiers, so a fling must not
+    /// outlive the ones it started with.
+    pub(super) fn cancel_if_modifiers_changed(&mut self, modifiers: Modifiers) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|fling| fling.modifiers != modifiers)
+        {
+            self.cancel();
+        }
+    }
+
+    pub(super) fn cancel_if_window(&mut self, window: &W) {
         if self.is_active_on(window) {
             self.cancel();
         }
@@ -110,7 +163,7 @@ impl ScrollMomentum {
 
     pub(super) fn start(
         &mut self,
-        window: WaylandWindowStatePtr,
+        window: W,
         time_ms: u32,
         position: Point<Pixels>,
         modifiers: Modifiers,
@@ -120,7 +173,7 @@ impl ScrollMomentum {
         self.cancel();
 
         let (velocity, boost_scale) = apply_boost(velocity, boost, time_ms, modifiers);
-        let viewport = window.content_size();
+        let viewport = window.size();
         let max_distance = point(
             viewport.width.to_f64() * Self::MAX_FLING_VIEWPORTS * boost_scale,
             viewport.height.to_f64() * Self::MAX_FLING_VIEWPORTS * boost_scale,
@@ -142,7 +195,7 @@ impl ScrollMomentum {
         true
     }
 
-    pub(super) fn advance(&mut self, now: Instant) -> Option<FlingTick> {
+    pub(super) fn advance(&mut self, now: Instant) -> Option<FlingTick<W>> {
         let fling = self.active.as_mut()?;
         fling.last_tick = now;
         let (delta, progress) = fling
@@ -167,8 +220,8 @@ impl ScrollMomentum {
     }
 }
 
-struct ActiveFling {
-    window: WaylandWindowStatePtr,
+struct ActiveFling<W> {
+    window: W,
     /// Captured at release so pressing Ctrl mid-fling does not zoom.
     modifiers: Modifiers,
     start_position: Point<Pixels>,
@@ -178,7 +231,7 @@ struct ActiveFling {
     curve: FlingCurve,
 }
 
-impl ActiveFling {
+impl<W> ActiveFling<W> {
     const POINTER_CANCEL_SLOP_PX: f64 = 8.0;
 
     fn exceeds_pointer_slop(&self, position: Point<Pixels>) -> bool {
@@ -191,6 +244,7 @@ impl ActiveFling {
                 velocity: self.start_velocity,
                 modifiers: self.modifiers,
                 last_time_ms: time_ms,
+                caught_at_ms: time_ms,
                 received_scroll: false,
             },
         )
@@ -210,7 +264,15 @@ struct VelocityTracker {
 }
 
 impl VelocityTracker {
-    const MAX_SAMPLES: usize = 3;
+    /// Enough to cover the span below at 7 ms between events.
+    const MAX_SAMPLES: usize = 8;
+    /// The release speed is taken from the newest movements that cover at
+    /// least this long, so that one odd event does not decide it.
+    const SPAN_MS: u32 = 40;
+    const MIN_SPEEDS: usize = 3;
+    /// A speed below this share of an older one counts as slower. 7 and 8 ms
+    /// of the same movement differ by less.
+    const SLOWER: f64 = 0.8;
     /// Fingers that send nothing for longer than this have come to rest. The
     /// same gap as `VELOCITY_ASSUME_STOPPED_GAP` of gpui's touch recognizer.
     const STOPPED_GAP_MS: u32 = 40;
@@ -233,64 +295,83 @@ impl VelocityTracker {
         }
     }
 
+    fn has_rested(&self, time_ms: u32) -> bool {
+        self.last_time_ms
+            .is_none_or(|last| time_ms.wrapping_sub(last) > Self::STOPPED_GAP_MS)
+    }
+
     fn take_velocity(&mut self, release_time_ms: u32) -> Point<f64> {
-        let rested = self
-            .last_time_ms
-            .is_none_or(|last| release_time_ms.wrapping_sub(last) > Self::STOPPED_GAP_MS);
-        if rested {
-            self.clear();
-            return Point::default();
-        }
-        let latest = self.latest_velocity();
+        let speeds = if self.has_rested(release_time_ms) {
+            Vec::new()
+        } else {
+            self.latest_speeds()
+        };
+        self.clear();
 
-        // Walk backward from (t = 0, pos = 0) at the newest event; negating both
-        // axes together preserves the ordinary least-squares slope.
-        let mut count = 1.0_f64;
-        let mut t = 0.0_f64;
-        let mut pos = Point::<f64>::default();
-        let mut sum_t = 0.0_f64;
-        let mut sum_tt = 0.0_f64;
-        let mut sum_pos = Point::<f64>::default();
-        let mut sum_t_pos = Point::<f64>::default();
+        let x: Vec<f64> = speeds.iter().map(|speed| speed.x).collect();
+        let y: Vec<f64> = speeds.iter().map(|speed| speed.y).collect();
+        point(Self::release_speed(&x), Self::release_speed(&y))
+    }
 
+    /// The speeds of the newest movements, newest first. Events of the same
+    /// millisecond count as one movement.
+    fn latest_speeds(&self) -> Vec<Point<f64>> {
+        let mut speeds = Vec::new();
+        let mut delta = Point::<f64>::default();
+        let mut span_ms = 0;
         for sample in &self.samples {
             // Movement from before a rest says nothing about the release.
             if sample.interval_ms > Self::STOPPED_GAP_MS {
                 break;
             }
-            t += f64::from(sample.interval_ms) / 1000.0;
-            pos += sample.delta.map(Pixels::to_f64);
-            count += 1.0;
-            sum_t += t;
-            sum_tt += t * t;
-            sum_pos += pos;
-            sum_t_pos += pos * t;
-        }
-        self.clear();
-
-        let denom = count * sum_tt - sum_t * sum_t;
-        if denom <= f64::EPSILON {
-            return Point::default();
-        }
-        let fitted = (sum_t_pos * count - sum_pos * sum_t) / denom;
-        // The fit averages over all samples, so fingers that slow down before
-        // lifting would make the content jump ahead at the release.
-        point(
-            no_faster_than(fitted.x, latest.x),
-            no_faster_than(fitted.y, latest.y),
-        )
-    }
-
-    /// The speed over the newest samples that span any time at all.
-    fn latest_velocity(&self) -> Point<f64> {
-        let mut delta = Point::<f64>::default();
-        for sample in &self.samples {
             delta += sample.delta.map(Pixels::to_f64);
-            if sample.interval_ms > 0 {
-                return delta * (1000.0 / f64::from(sample.interval_ms));
+            if sample.interval_ms == 0 {
+                continue;
+            }
+            speeds.push(delta * (1000.0 / f64::from(sample.interval_ms)));
+            delta = Point::default();
+            span_ms += sample.interval_ms;
+            if speeds.len() >= Self::MIN_SPEEDS && span_ms >= Self::SPAN_MS {
+                break;
             }
         }
-        Point::default()
+        speeds
+    }
+
+    /// One axis of the release velocity, from its speeds, newest first.
+    ///
+    /// The median ignores a single zero, reversed or late event. Fingers that
+    /// slow down before lifting show two slower movements in a row, and then the
+    /// newest speed counts, so the content does not jump ahead.
+    fn release_speed(speeds: &[f64]) -> f64 {
+        let (newest, second) = match speeds {
+            [] => return 0.0,
+            [only] => return *only,
+            [newest, second, ..] => (*newest, *second),
+        };
+        let mut sorted = speeds.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let middle = sorted.len() / 2;
+        let median = if sorted.len().is_multiple_of(2) {
+            (sorted[middle - 1] + sorted[middle]) / 2.0
+        } else {
+            sorted[middle]
+        };
+
+        if let Some(&third) = speeds.get(2) {
+            let slower =
+                |speed: f64| speed * third.signum() < third.abs() * Self::SLOWER && third != 0.0;
+            if slower(newest) && slower(second) {
+                return no_faster_than(median, newest);
+            }
+        }
+        // While speeding up, both newest movements are faster than the median.
+        let confirmed = no_faster_than(newest, second);
+        if confirmed * median > 0.0 && confirmed.abs() > median.abs() {
+            confirmed
+        } else {
+            median
+        }
     }
 }
 
@@ -404,13 +485,20 @@ struct FlingBoost {
     velocity: Point<f64>,
     modifiers: Modifiers,
     last_time_ms: u32,
+    /// When the fingers caught the fling.
+    caught_at_ms: u32,
     received_scroll: bool,
 }
 
+/// Only a real flick adds to the last one: it follows at once, goes the same
+/// way, is short and is fast. The speed floors and the 50 ms between events are
+/// those of Chromium's fling booster (`fling_booster.cc`).
 impl FlingBoost {
     const MIN_FLING_SPEED_PX_PER_SEC: f64 = 350.0;
     const MIN_SCROLL_SPEED_PX_PER_SEC: f64 = 150.0;
     const TIMEOUT_MS: u32 = 50;
+    /// Fingers that stay longer than this are dragging, not flicking.
+    const MAX_GESTURE_MS: u32 = 200;
     /// Each flick adds its speed to the last one; this ends the growth.
     const MAX_SPEED_PX_PER_SEC: f64 = 30_000.0;
 
@@ -434,6 +522,7 @@ impl FlingBoost {
 
     fn applies_to(&self, time_ms: u32, velocity: Point<f64>, modifiers: Modifiers) -> bool {
         self.received_scroll
+            && time_ms.wrapping_sub(self.caught_at_ms) <= Self::MAX_GESTURE_MS
             && time_ms.wrapping_sub(self.last_time_ms) <= Self::TIMEOUT_MS
             && self.modifiers == modifiers
             && dot(self.velocity, velocity) > 0.0
@@ -544,27 +633,256 @@ mod tests {
         assert!((velocity.y - 1000.0).abs() < 0.01, "{velocity:?}");
     }
 
-    #[test]
-    fn slowing_fingers_release_no_faster_than_they_last_moved() {
-        let velocity = velocity_of(&[(0, 20.0), (10, 20.0), (20, 10.0), (30, 2.0)], 35);
-        assert!((velocity.y - 200.0).abs() < 0.01, "{velocity:?}");
+    /// Speed of a gesture that stops 6 ms after its last movement. Each entry
+    /// is the time since the one before and the movement.
+    fn release_speed_of(movements: &[(u32, f32)]) -> f64 {
+        let mut time_ms = 0;
+        let events: Vec<_> = movements
+            .iter()
+            .map(|&(interval_ms, y)| {
+                time_ms += interval_ms;
+                (time_ms, y)
+            })
+            .collect();
+        velocity_of(&events, time_ms + 6).y
     }
 
     #[test]
-    fn latest_speed_spans_events_of_the_same_millisecond() {
+    fn one_odd_event_does_not_spoil_a_flick() {
+        let cases: &[(&str, &[(u32, f32)], f64)] = &[
+            (
+                "7 ms",
+                &[(0, 14.0), (7, 14.0), (7, 14.0), (7, 14.0), (7, 14.0)],
+                2000.0,
+            ),
+            (
+                "16 ms",
+                &[(0, 32.0), (16, 32.0), (16, 32.0), (16, 32.0)],
+                2000.0,
+            ),
+            (
+                "jitter",
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (8, 20.0), (8, -0.3)],
+                2500.0,
+            ),
+            (
+                "forward jitter",
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (8, 20.0), (8, 0.3)],
+                2500.0,
+            ),
+            (
+                "sideways last",
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (8, 20.0), (8, 0.0)],
+                2500.0,
+            ),
+            (
+                "late last",
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (8, 20.0), (30, 20.0)],
+                2500.0,
+            ),
+            (
+                "late before",
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (30, 20.0), (8, 20.0)],
+                2500.0,
+            ),
+            (
+                "7 and 8 ms",
+                &[(0, 20.0), (7, 20.0), (8, 20.0), (7, 20.0), (8, 20.0)],
+                2500.0,
+            ),
+            (
+                "speeding up",
+                &[(0, 8.0), (8, 12.0), (8, 16.0), (8, 20.0), (8, 24.0)],
+                2500.0,
+            ),
+        ];
+        for &(name, movements, expected) in cases {
+            let speed = release_speed_of(movements);
+            // 7 and 8 ms of the same movement read as speeds 14 % apart.
+            assert!(
+                (speed - expected).abs() < expected * 0.08,
+                "{name}: {speed}"
+            );
+        }
+    }
+
+    #[test]
+    fn slowing_fingers_release_no_faster_than_they_last_moved() {
+        let cases: &[(&[(u32, f32)], f64)] = &[
+            (&[(0, 20.0), (10, 20.0), (10, 10.0), (10, 2.0)], 200.0),
+            (
+                &[(0, 20.0), (8, 20.0), (8, 20.0), (8, 2.0), (8, 2.0)],
+                250.0,
+            ),
+            (
+                &[
+                    (0, 20.0),
+                    (8, 20.0),
+                    (8, 16.0),
+                    (8, 12.0),
+                    (8, 8.0),
+                    (8, 4.0),
+                ],
+                500.0,
+            ),
+            (
+                &[(0, 32.0), (16, 32.0), (16, 32.0), (16, 8.0), (16, 4.0)],
+                250.0,
+            ),
+        ];
+        for &(movements, newest) in cases {
+            let speed = release_speed_of(movements);
+            assert!((speed - newest).abs() < 1.0, "{movements:?}: {speed}");
+        }
+    }
+
+    #[test]
+    fn events_of_the_same_millisecond_are_one_movement() {
         let velocity = velocity_of(&[(0, 10.0), (10, 10.0), (20, 5.0), (20, 5.0)], 25);
-        assert!(velocity.y > 500.0, "{velocity:?}");
+        assert!((velocity.y - 1000.0).abs() < 0.01, "{velocity:?}");
     }
 
     #[test]
     fn reversing_fingers_do_not_fling_backwards() {
-        let velocity = velocity_of(&[(0, 10.0), (10, 10.0), (20, 10.0), (30, -2.0)], 35);
-        assert_eq!(velocity.y, 0.0);
+        for back in [-2.0, -10.0] {
+            let events = [(0, 10.0), (10, 10.0), (20, 10.0), (30, back), (40, back)];
+            let speed = velocity_of(&events, 45).y;
+            assert!(speed <= 0.0, "{back}: {speed}");
+        }
+    }
+
+    #[derive(Clone)]
+    struct FakeWindow;
+
+    impl FlingWindow for FakeWindow {
+        fn size(&self) -> Size<Pixels> {
+            gpui::size(px(1000.0), px(800.0))
+        }
+
+        fn is_same(&self, _: &Self) -> bool {
+            true
+        }
+    }
+
+    struct Touchpad {
+        momentum: ScrollMomentum<FakeWindow>,
+        _event_loop: calloop::EventLoop<'static, ()>,
+    }
+
+    impl Touchpad {
+        fn new() -> Self {
+            let event_loop = calloop::EventLoop::try_new().unwrap();
+            Self {
+                momentum: ScrollMomentum::new(event_loop.handle()),
+                _event_loop: event_loop,
+            }
+        }
+
+        fn frame(&mut self, motion: Option<(u32, f32, u8)>, stopped: u8) -> bool {
+            let motion = motion.map(|(time_ms, y, axes)| (time_ms, point(px(0.0), px(y)), axes));
+            self.momentum.finger_frame(motion, stopped)
+        }
+
+        fn lift(&mut self, time_ms: u32) -> f64 {
+            assert!(self.frame(None, VERTICAL_AXIS));
+            self.momentum
+                .start(FakeWindow, time_ms, Point::default(), Modifiers::default());
+            self.momentum
+                .active
+                .as_ref()
+                .map_or(0.0, |fling| fling.start_velocity.y)
+        }
+
+        /// Fingers move `count` times, 8 ms apart, from `from_ms`, then lift.
+        fn swipe(&mut self, from_ms: u32, count: u32, delta: f32) -> f64 {
+            let mut time_ms = from_ms;
+            for step in 0..count {
+                time_ms = from_ms + step * 8;
+                self.frame(Some((time_ms, delta, VERTICAL_AXIS)), 0);
+            }
+            self.lift(time_ms + 4)
+        }
+    }
+
+    #[test]
+    fn quick_flicks_add_up() {
+        let mut touchpad = Touchpad::new();
+        assert_eq!(touchpad.swipe(1000, 4, 16.0), 2000.0);
+        assert_eq!(touchpad.swipe(1100, 4, 16.0), 4000.0);
+        assert_eq!(touchpad.swipe(1200, 4, 16.0), 6000.0);
+    }
+
+    #[test]
+    fn catching_a_fling_and_dragging_slowly_drops_its_speed() {
+        let mut touchpad = Touchpad::new();
+        touchpad.swipe(1000, 4, 64.0);
+        // 400 px/s for 3 s.
+        assert_eq!(touchpad.swipe(1050, 375, 3.2).round(), 400.0);
+    }
+
+    #[test]
+    fn catching_a_fling_and_dragging_long_and_fast_drops_its_speed() {
+        let mut touchpad = Touchpad::new();
+        touchpad.swipe(1000, 4, 64.0);
+        assert_eq!(touchpad.swipe(1050, 40, 16.0), 2000.0);
+    }
+
+    #[test]
+    fn a_flick_the_other_way_drops_the_speed_of_the_fling() {
+        let mut touchpad = Touchpad::new();
+        touchpad.swipe(1000, 4, 16.0);
+        assert_eq!(touchpad.swipe(1050, 4, -16.0), -2000.0);
+    }
+
+    #[test]
+    fn a_fling_waits_until_every_moving_axis_has_stopped() {
+        let both = VERTICAL_AXIS | HORIZONTAL_AXIS;
+        let mut touchpad = Touchpad::new();
+        assert!(!touchpad.frame(Some((1000, 16.0, both)), 0));
+        assert!(!touchpad.frame(None, HORIZONTAL_AXIS));
+        assert!(!touchpad.frame(Some((1008, 16.0, VERTICAL_AXIS)), 0));
+        assert!(touchpad.frame(None, VERTICAL_AXIS));
+        // A second stop, or one for an axis that never moved, releases nothing.
+        assert!(!touchpad.frame(None, both));
+        assert!(!touchpad.frame(Some((2000, 16.0, VERTICAL_AXIS)), HORIZONTAL_AXIS));
+    }
+
+    #[test]
+    fn a_stop_in_the_frame_of_the_last_movement_counts() {
+        let mut touchpad = Touchpad::new();
+        touchpad.frame(Some((1000, 16.0, VERTICAL_AXIS)), 0);
+        assert!(touchpad.frame(Some((1008, 16.0, VERTICAL_AXIS)), VERTICAL_AXIS));
+    }
+
+    #[test]
+    fn an_axis_without_a_stop_is_forgotten_after_a_rest() {
+        let mut touchpad = Touchpad::new();
+        touchpad.frame(Some((1000, 16.0, HORIZONTAL_AXIS)), 0);
+        touchpad.frame(Some((2000, 16.0, VERTICAL_AXIS)), 0);
+        assert!(touchpad.frame(None, VERTICAL_AXIS));
+    }
+
+    #[test]
+    fn changed_modifiers_end_the_fling() {
+        let mut touchpad = Touchpad::new();
+        touchpad.swipe(1000, 4, 16.0);
+        touchpad
+            .momentum
+            .cancel_if_modifiers_changed(Modifiers::default());
+        assert!(touchpad.momentum.last_tick().is_some());
+        touchpad
+            .momentum
+            .cancel_if_modifiers_changed(Modifiers::control());
+        assert!(touchpad.momentum.last_tick().is_none());
     }
 
     #[test]
     fn non_finite_velocity_does_not_fling() {
-        for velocity in [point(f64::NAN, 1000.0), point(1000.0, f64::INFINITY)] {
+        for velocity in [
+            point(f64::NAN, 1000.0),
+            point(1000.0, f64::NAN),
+            point(1000.0, f64::INFINITY),
+        ] {
             assert!(FlingCurve::new(velocity, point(3000.0, 2000.0)).is_none());
         }
     }
@@ -635,6 +953,7 @@ mod tests {
             velocity: point(0.0, 2000.0),
             modifiers: Modifiers::default(),
             last_time_ms: 100,
+            caught_at_ms: 100,
             received_scroll: false,
         }
     }

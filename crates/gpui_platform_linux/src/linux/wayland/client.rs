@@ -84,7 +84,7 @@ use xkbcommon::xkb::{self, KEYMAP_COMPILE_NO_FLAGS, Keycode};
 
 use super::{
     display::{WaylandDisplay, refresh_interval_from_millihertz},
-    scroll::ScrollMomentum,
+    scroll::{HORIZONTAL_AXIS, ScrollMomentum, VERTICAL_AXIS},
     window::{ImeInput, WaylandWindowStatePtr},
 };
 
@@ -405,7 +405,9 @@ pub(crate) struct WaylandClientState {
     horizontal_modifier: f32,
     scroll_event_received: bool,
     continuous_scroll_time: Option<u32>,
+    continuous_scroll_axes: u8,
     axis_stop_time: Option<u32>,
+    stopped_scroll_axes: u8,
     scroll_momentum: ScrollMomentum,
     enter_token: Option<()>,
     button_pressed: Option<MouseButton>,
@@ -847,10 +849,13 @@ impl WaylandClientStatePtr {
         // Frame callbacks normally drive each momentum tick in lockstep with
         // VSync. This fallback timer advances the fling if callbacks stop
         // arriving (for example, while the window is occluded or stops redrawing).
+        // The first tick does not wait that long: no callback is pending when
+        // the last movement has already been drawn.
         let this = self.clone();
+        let mut first = true;
         let timer = state
             .loop_handle
-            .insert_source(Timer::from_duration(FLING_FRAME_TIMEOUT), move |_, _, _| {
+            .insert_source(Timer::from_duration(FLING_FIRST_TICK), move |_, _, _| {
                 let Some(client) = this.0.upgrade() else {
                     return TimeoutAction::Drop;
                 };
@@ -859,7 +864,7 @@ impl WaylandClientStatePtr {
                     .scroll_momentum
                     .last_tick()
                     .is_some_and(|last_tick| last_tick.elapsed() >= FLING_FRAME_TIMEOUT);
-                if stale {
+                if std::mem::take(&mut first) || stale {
                     this.advance_scroll_momentum();
                 }
                 let mut state = client.borrow_mut();
@@ -899,6 +904,7 @@ impl WaylandClientStatePtr {
 
 /// Fallback interval for advancing scroll momentum when no frame callback arrives.
 const FLING_FRAME_TIMEOUT: Duration = Duration::from_millis(25);
+const FLING_FIRST_TICK: Duration = Duration::from_millis(8);
 
 impl WaylandClientState {
     fn hide_cursor_until_mouse_moves(&mut self) {
@@ -1196,7 +1202,9 @@ impl WaylandConnection {
             capslock: Capslock { on: false },
             scroll_event_received: false,
             continuous_scroll_time: None,
+            continuous_scroll_axes: 0,
             axis_stop_time: None,
+            stopped_scroll_axes: 0,
             scroll_momentum: ScrollMomentum::new(handle.clone()),
             axis_source: AxisSource::Wheel,
             mouse_location: None,
@@ -2220,6 +2228,8 @@ impl Dispatch<wl_keyboard::WlKeyboard, ()> for WaylandClientStatePtr {
                     keymap_state.serialize_layout(xkbcommon::xkb::STATE_LAYOUT_EFFECTIVE);
                 keymap_state.update_mask(mods_depressed, mods_latched, mods_locked, 0, 0, group);
                 state.modifiers = modifiers_from_xkb(keymap_state);
+                let modifiers = state.modifiers;
+                state.scroll_momentum.cancel_if_modifiers_changed(modifiers);
                 let keymap_state = state.keymap_state.as_mut().unwrap();
                 state.capslock = capslock_from_xkb(keymap_state);
 
@@ -2744,6 +2754,7 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                 if state.axis_source == AxisSource::Wheel || value == 0.0 {
                     return;
                 }
+                state.continuous_scroll_axes |= axis_bit(axis);
                 let axis = if state.modifiers.shift {
                     wl_pointer::Axis::HorizontalScroll
                 } else {
@@ -2825,61 +2836,76 @@ impl Dispatch<wl_pointer::WlPointer, ()> for WaylandClientStatePtr {
                     _ => unreachable!(),
                 }
             }
-            wl_pointer::Event::AxisStop { time, .. } => {
+            wl_pointer::Event::AxisStop {
+                time,
+                axis: WEnum::Value(axis),
+            } => {
                 state.axis_stop_time = Some(time);
+                state.stopped_scroll_axes |= axis_bit(axis);
             }
             wl_pointer::Event::Frame => {
                 // axis_source may arrive after axis/axis_stop within the same frame.
                 let is_finger = state.axis_source == AxisSource::Finger;
                 let finger_scroll_time = state.continuous_scroll_time.take().filter(|_| is_finger);
                 let finger_stop_time = state.axis_stop_time.take().filter(|_| is_finger);
+                let moved_axes = std::mem::take(&mut state.continuous_scroll_axes);
+                let stopped_axes = std::mem::take(&mut state.stopped_scroll_axes);
 
+                let motion = finger_scroll_time
+                    .zip(state.continuous_scroll_delta)
+                    .map(|(time, delta)| (time, delta, moved_axes));
+                // Movement that is not from a finger ends the gesture and the fling.
+                if state.scroll_event_received && motion.is_none() {
+                    state.scroll_momentum.reset();
+                }
+                let stopped_axes = if is_finger { stopped_axes } else { 0 };
+                let release_time = state
+                    .scroll_momentum
+                    .finger_frame(motion, stopped_axes)
+                    .then_some(finger_stop_time)
+                    .flatten();
+
+                let mut scrolled = None;
                 if state.scroll_event_received {
                     state.scroll_event_received = false;
-                    if let Some((time, delta)) =
-                        finger_scroll_time.zip(state.continuous_scroll_delta)
-                    {
-                        state.scroll_momentum.record_scroll(time, delta);
-                    } else {
-                        state.scroll_momentum.reset();
-                    }
                     let continuous = state.continuous_scroll_delta.take();
                     let discrete = state.discrete_scroll_delta.take();
-                    if let Some(continuous) = continuous {
-                        if let Some(window) = state.mouse_focused_window.clone() {
-                            let input = PlatformInput::Scroll(ScrollEvent {
-                                position: state.mouse_location.unwrap(),
-                                delta: ScrollDelta::Pixels(continuous),
-                                modifiers: state.modifiers,
-                                touch_phase: TouchPhase::Moved,
-                                source: ScrollSource::Pointer,
-                            });
-                            drop(state);
-                            window.handle_input(input);
-                        }
-                    } else if let Some(discrete) = discrete
+                    let delta = continuous
+                        .map(ScrollDelta::Pixels)
+                        .or(discrete.map(ScrollDelta::Lines));
+                    if let Some(delta) = delta
                         && let Some(window) = state.mouse_focused_window.clone()
                     {
                         let input = PlatformInput::Scroll(ScrollEvent {
                             position: state.mouse_location.unwrap(),
-                            delta: ScrollDelta::Lines(discrete),
+                            delta,
                             modifiers: state.modifiers,
                             touch_phase: TouchPhase::Moved,
                             source: ScrollSource::Pointer,
                         });
-                        drop(state);
-                        window.handle_input(input);
+                        scrolled = Some((window, input));
                     }
-                } else if let Some(time) = finger_stop_time
-                    && !state.scroll_momentum.is_active()
-                {
-                    // Compositors may report axis_stop for each axis in separate
-                    // frames; ignore follow-up stops once momentum has started.
-                    this.start_scroll_momentum(&mut state, time);
+                }
+                drop(state);
+
+                if let Some((window, input)) = scrolled {
+                    window.handle_input(input);
+                }
+                // After the frame's movement, which was delivered above.
+                if let Some(time) = release_time {
+                    this.start_scroll_momentum(&mut client.borrow_mut(), time);
                 }
             }
             _ => {}
         }
+    }
+}
+
+fn axis_bit(axis: wl_pointer::Axis) -> u8 {
+    match axis {
+        wl_pointer::Axis::VerticalScroll => VERTICAL_AXIS,
+        wl_pointer::Axis::HorizontalScroll => HORIZONTAL_AXIS,
+        _ => 0,
     }
 }
 
