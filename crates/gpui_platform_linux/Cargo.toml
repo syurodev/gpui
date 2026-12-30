@@ -53,16 +53,18 @@ screen-capture = [
 ]
 
 
+# Fork only: the gpui crates by version, so that a program that patches this one
+# crate keeps the published ones. The root Cargo.toml points them back here.
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
 accesskit.workspace = true
 accesskit_unix = { workspace = true, optional = true }
 anyhow.workspace = true
 bytemuck.workspace = true
 futures.workspace = true
-gpui.workspace = true
-gpui_util.workspace = true
-gpui_renderer_wgpu = { workspace = true, optional = true, features = ["font-kit"] }
-http_client.workspace = true
+gpui = { version = "=0.3.0", default-features = false }
+gpui_util = "=0.3.0"
+gpui_renderer_wgpu = { version = "=0.3.0", optional = true, features = ["font-kit"] }
+http_client = { version = "=0.3.0", package = "gpui_http_client" }
 libc.workspace = true
 log.workspace = true
 parking_lot.workspace = true
@@ -130,7 +132,7 @@ xim = { features = [
 ], package = "zed-xim", version = "=0.3.0", optional = true }
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dev-dependencies]
-gpui = { path = "../../crates/gpui", default-features = false , package = "gpui", features = ["test-support"] }
+gpui = { version = "=0.3.0", default-features = false, features = ["test-support"] }
 
 [package.metadata.cargo-shear]
 ignored = ["scap"]

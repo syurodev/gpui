@@ -215,3 +215,11 @@ debug = "full"
 debug = "limited"
 lto = "thin"
 codegen-units = 1
+
+# Fork only: gpui_platform_linux asks for these by version (see its Cargo.toml).
+# Cargo ignores this table when the crate is used from git.
+[patch.crates-io]
+gpui = { path = "crates/gpui" }
+gpui_util = { path = "crates/gpui_util" }
+gpui_renderer_wgpu = { path = "crates/gpui_renderer_wgpu" }
+gpui_http_client = { path = "crates/http_client" }
