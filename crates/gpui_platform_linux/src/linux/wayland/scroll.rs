@@ -211,7 +211,9 @@ struct VelocityTracker {
 
 impl VelocityTracker {
     const MAX_SAMPLES: usize = 3;
-    const SAMPLE_WINDOW_MS: u32 = 200;
+    /// Fingers that send nothing for longer than this have come to rest. The
+    /// same gap as `VELOCITY_ASSUME_STOPPED_GAP` of gpui's touch recognizer.
+    const STOPPED_GAP_MS: u32 = 40;
 
     fn clear(&mut self) {
         self.samples.clear();
@@ -232,9 +234,14 @@ impl VelocityTracker {
     }
 
     fn take_velocity(&mut self, release_time_ms: u32) -> Point<f64> {
-        let mut age_ms = self
+        let rested = self
             .last_time_ms
-            .map_or(0, |last| release_time_ms.wrapping_sub(last));
+            .is_none_or(|last| release_time_ms.wrapping_sub(last) > Self::STOPPED_GAP_MS);
+        if rested {
+            self.clear();
+            return Point::default();
+        }
+        let latest = self.latest_velocity();
 
         // Walk backward from (t = 0, pos = 0) at the newest event; negating both
         // axes together preserves the ordinary least-squares slope.
@@ -247,8 +254,8 @@ impl VelocityTracker {
         let mut sum_t_pos = Point::<f64>::default();
 
         for sample in &self.samples {
-            age_ms = age_ms.saturating_add(sample.interval_ms);
-            if age_ms > Self::SAMPLE_WINDOW_MS {
+            // Movement from before a rest says nothing about the release.
+            if sample.interval_ms > Self::STOPPED_GAP_MS {
                 break;
             }
             t += f64::from(sample.interval_ms) / 1000.0;
@@ -265,7 +272,25 @@ impl VelocityTracker {
         if denom <= f64::EPSILON {
             return Point::default();
         }
-        (sum_t_pos * count - sum_pos * sum_t) / denom
+        let fitted = (sum_t_pos * count - sum_pos * sum_t) / denom;
+        // The fit averages over all samples, so fingers that slow down before
+        // lifting would make the content jump ahead at the release.
+        point(
+            no_faster_than(fitted.x, latest.x),
+            no_faster_than(fitted.y, latest.y),
+        )
+    }
+
+    /// The speed over the newest samples that span any time at all.
+    fn latest_velocity(&self) -> Point<f64> {
+        let mut delta = Point::<f64>::default();
+        for sample in &self.samples {
+            delta += sample.delta.map(Pixels::to_f64);
+            if sample.interval_ms > 0 {
+                return delta * (1000.0 / f64::from(sample.interval_ms));
+            }
+        }
+        Point::default()
     }
 }
 
@@ -307,7 +332,8 @@ impl FlingCurve {
         } else {
             (velocity.x.abs(), distance.x.abs())
         };
-        if !dominant_speed.is_finite() || dominant_distance < 1.0 {
+        // `f64::min` drops a NaN, so the other axis would turn into the limit.
+        if !velocity.x.is_finite() || !velocity.y.is_finite() || dominant_distance < 1.0 {
             return None;
         }
 
@@ -385,6 +411,8 @@ impl FlingBoost {
     const MIN_FLING_SPEED_PX_PER_SEC: f64 = 350.0;
     const MIN_SCROLL_SPEED_PX_PER_SEC: f64 = 150.0;
     const TIMEOUT_MS: u32 = 50;
+    /// Each flick adds its speed to the last one; this ends the growth.
+    const MAX_SPEED_PX_PER_SEC: f64 = 30_000.0;
 
     fn continues_with(&mut self, time_ms: u32, delta: Point<Pixels>) -> bool {
         let interval_ms = time_ms.wrapping_sub(self.last_time_ms);
@@ -423,8 +451,17 @@ fn apply_boost(
         return (velocity, 1.0);
     };
     let max_axis = |v: Point<f64>| v.x.abs().max(v.y.abs());
-    let combined = velocity + boost.velocity;
+    let limit = FlingBoost::MAX_SPEED_PX_PER_SEC;
+    let combined = (velocity + boost.velocity).map(|v| v.clamp(-limit, limit));
     (combined, max_axis(combined) / max_axis(velocity))
+}
+
+/// `fitted`, limited to the speed and direction of `latest`.
+fn no_faster_than(fitted: f64, latest: f64) -> f64 {
+    if fitted * latest <= 0.0 {
+        return 0.0;
+    }
+    fitted.abs().min(latest.abs()).copysign(fitted)
 }
 
 fn dot(a: Point<f64>, b: Point<f64>) -> f64 {
@@ -492,6 +529,57 @@ mod tests {
         tracker.push(10, point(px(0.0), px(10.0)));
         assert!(tracker.take_velocity(20).y > 0.0);
         assert_eq!(tracker.take_velocity(20), Point::default());
+    }
+
+    #[test]
+    fn resting_for_longer_than_the_gap_does_not_fling() {
+        let events = [(0, 10.0), (10, 10.0), (20, 10.0)];
+        assert!(velocity_of(&events, 60).y > 0.0);
+        assert_eq!(velocity_of(&events, 61), Point::default());
+    }
+
+    #[test]
+    fn movement_before_a_pause_is_not_counted() {
+        let velocity = velocity_of(&[(0, 1.0), (10, 1.0), (100, 10.0), (110, 10.0)], 115);
+        assert!((velocity.y - 1000.0).abs() < 0.01, "{velocity:?}");
+    }
+
+    #[test]
+    fn slowing_fingers_release_no_faster_than_they_last_moved() {
+        let velocity = velocity_of(&[(0, 20.0), (10, 20.0), (20, 10.0), (30, 2.0)], 35);
+        assert!((velocity.y - 200.0).abs() < 0.01, "{velocity:?}");
+    }
+
+    #[test]
+    fn latest_speed_spans_events_of_the_same_millisecond() {
+        let velocity = velocity_of(&[(0, 10.0), (10, 10.0), (20, 5.0), (20, 5.0)], 25);
+        assert!(velocity.y > 500.0, "{velocity:?}");
+    }
+
+    #[test]
+    fn reversing_fingers_do_not_fling_backwards() {
+        let velocity = velocity_of(&[(0, 10.0), (10, 10.0), (20, 10.0), (30, -2.0)], 35);
+        assert_eq!(velocity.y, 0.0);
+    }
+
+    #[test]
+    fn non_finite_velocity_does_not_fling() {
+        for velocity in [point(f64::NAN, 1000.0), point(1000.0, f64::INFINITY)] {
+            assert!(FlingCurve::new(velocity, point(3000.0, 2000.0)).is_none());
+        }
+    }
+
+    #[test]
+    fn repeated_flicks_stop_adding_up_at_the_limit() {
+        assert_eq!(
+            boosted_speed(
+                &[(100, 5.0), (108, 5.0)],
+                116,
+                29_000.0,
+                Modifiers::default()
+            ),
+            FlingBoost::MAX_SPEED_PX_PER_SEC
+        );
     }
 
     fn total_distance(mut curve: FlingCurve, step_ms: u64) -> Point<Pixels> {
